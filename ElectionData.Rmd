@@ -1,0 +1,439 @@
+---
+title: "ElectionData"
+author: "Skye Bertain"
+date: "2026-11-23"
+output: html_document
+---
+
+# Clean the data
+
+```{r}
+library(dplyr)
+library(readr)
+
+# ---- 1. Load ----
+house  <- read_csv('/Users/skyeb/Desktop/Elections Flipping/1976-2024-house.tab')
+senate <- read_csv('/Users/skyeb/Desktop/Elections Flipping/1976-2024-senate-state.csv')
+
+# House party labels are messy (Minnesota's DFL, North Dakota's NPL, etc.)
+dem_labels <- c("DEMOCRAT", "DEMOCRATIC", "DEMOCRATIC-FARMER-LABOR",
+                "DEMOCRATIC-FARM-LABOR", "DEMOCRATIC-NPL",
+                "DEMOCRATIC-NONPARTISAN LEAGUE")
+
+# ---- 2. General elections only, no specials/write-ins ----
+house2 <- house %>%
+  filter(stage == "GEN", !special, !writein) %>%
+  transmute(office = "HOUSE", year, state_po, district = as.character(district),
+            candidate,
+            party = case_when(party %in% dem_labels ~ "D",
+                              party == "REPUBLICAN" ~ "R",
+                              TRUE ~ "O"),
+            votes = candidatevotes)
+
+senate2 <- senate %>%
+  filter(toupper(stage) == "GEN", !special, !writein) %>%
+  transmute(office = "SENATE", year, state_po, district = as.character(district),
+            candidate,
+            party = case_when(party_simplified == "DEMOCRAT" ~ "D",
+                              party_simplified == "REPUBLICAN" ~ "R",
+                              TRUE ~ "O"),
+            votes = candidatevotes)
+
+# ---- 3. One row per race (fusion candidates are added together) ----
+name_key <- function(x) {
+  x <- gsub("[^A-Z ]", "", toupper(x))
+  x <- gsub("\\b(JR|SR|II|III|IV)\\b", "", x, perl = TRUE)
+  x <- gsub(" ", "", x)
+  substring(x, nchar(x) - 5)
+}
+
+cand <- bind_rows(house2, senate2) %>%
+  filter(!candidate %in% c("BLANK", "VOID", "SCATTERING")) %>%
+  group_by(office, year, state_po, district, candidate) %>%
+  summarise(votes = sum(votes), is_d = any(party == "D"), is_r = any(party == "R"),
+            .groups = "drop") %>%
+  mutate(key = name_key(candidate))
+
+races <- cand %>%
+  group_by(office, year, state_po, district) %>%
+  summarise(blue_votes = sum(votes[is_d]),
+            red_votes  = sum(votes[is_r & !is_d]),
+            winner_key = key[which.max(votes)],
+            .groups = "drop")
+
+# ---- 4. Race-level columns ----
+races <- races %>%
+  mutate(blue_share  = blue_votes / (blue_votes + red_votes),   # two-party share
+         blue_win    = as.numeric(blue_votes > red_votes),
+         uncontested = blue_votes == 0 | red_votes == 0,
+         presidential_year = as.numeric(year %% 4 == 0),
+         midterm_year = as.numeric(!presidential_year),
+         # party of the president on election day: 1 = Democrat, 0 = Republican
+         president_blue = case_when(year <= 1976 ~ 0,    # Ford
+                                    year <= 1980 ~ 1,    # Carter
+                                    year <= 1992 ~ 0,    # Reagan, Bush
+                                    year <= 2000 ~ 1,    # Clinton
+                                    year <= 2008 ~ 0,    # G.W. Bush
+                                    year <= 2016 ~ 1,    # Obama
+                                    year <= 2020 ~ 0,    # Trump
+                                    year <= 2024 ~ 1,    # Biden
+                                    TRUE ~ 0),           # Trump (2026)
+         # years the president's party has held the White House
+         party_years = year - case_when(year <= 1976 ~ 1969,   # Republicans since Nixon
+                                        year <= 1980 ~ 1977,   # Carter
+                                        year <= 1992 ~ 1981,   # Reagan, Bush
+                                        year <= 2000 ~ 1993,   # Clinton
+                                        year <= 2008 ~ 2001,   # G.W. Bush
+                                        year <= 2016 ~ 2009,   # Obama
+                                        year <= 2020 ~ 2017,   # Trump
+                                        year <= 2024 ~ 2021,   # Biden
+                                        TRUE ~ 2025),          # Trump (2026)
+         house  = as.numeric(office == "HOUSE"),
+         senate = as.numeric(office == "SENATE"),
+         gap = ifelse(office == "HOUSE", 2, 6),                # years between elections for a seat
+         blue_party_years = ifelse(president_blue == 1, party_years, -party_years))
+
+# ---- 5. Attach the previous election for the same seat ----
+prev <- races %>%
+  transmute(office, state_po, district,
+            year = year + gap,
+            prev_blue_share = blue_share,
+            prev_blue_win = blue_win,
+            prev_uncontested = uncontested,
+            prev_winner_key = winner_key)
+
+cand_keys <- paste(cand$office, cand$year, cand$state_po, cand$district, cand$key)
+
+races <- races %>%
+  left_join(prev, by = c("office", "state_po", "district", "year")) %>%
+  mutate(flip        = as.numeric(blue_win != prev_blue_win),
+         same_party_as_president = as.numeric(prev_blue_win == president_blue),
+         blue_change = blue_share - prev_blue_share,
+         incumbent_running = ifelse(is.na(prev_winner_key), NA,
+                                    as.numeric(paste(office, year, state_po, district, prev_winner_key) %in% cand_keys)),
+         blue_incumbent = ifelse(incumbent_running == 1, ifelse(prev_blue_win == 1, 1, -1), 0))
+
+# ---- 5b. State unemployment rate for the previous year ----
+unemp <- read_csv('/Users/skyeb/Desktop/Elections Flipping/Unemployment in America Per US State.csv')
+
+unemp_year <- unemp %>%
+  mutate(state_po = ifelse(`State/Area` == "District of Columbia", "DC",
+                           state.abb[match(`State/Area`, state.name)]),
+         rate = as.numeric(trimws(as.character(`Percent (%) of Labor Force Unemployed in State/Area`)))) %>%
+  filter(!is.na(state_po)) %>%
+  group_by(state_po, year = Year) %>%
+  summarise(unemp_prev_year = mean(rate, na.rm = TRUE), .groups = "drop") %>%
+  mutate(year = year + 1)   # a 2018 race gets the 2017 rate
+
+races <- left_join(races, unemp_year, by = c("state_po", "year"))
+
+# ---- 5c. Presidential approval in the 90 days before each election ----
+approval <- read_csv('/Users/skyeb/Desktop/Elections Flipping/historical_approval_polls.csv')
+
+# election day = the Tuesday after the first Monday in November
+election_years <- seq(1976, 2024, by = 2)
+election_date  <- as.Date(paste0(election_years, "-11-02"))
+election_date  <- election_date + ((2 - as.POSIXlt(election_date)$wday) %% 7)
+elections <- data.frame(year = election_years, election_date = election_date)
+
+approval_year <- merge(approval, elections, by = NULL) %>%
+  filter(poll_end <= election_date, poll_end > election_date - 90) %>%
+  group_by(year) %>%
+  summarise(mean_approval = mean(approval),
+            net_approval  = mean(approval - disapproval),
+            n_polls       = n(),
+            .groups = "drop")
+
+races <- left_join(races, approval_year, by = "year")
+
+# positive = good for Democrats
+races <- races %>%
+  mutate(blue_net_approval = ifelse(president_blue == 1, net_approval, -net_approval))
+
+# ---- 5d. Real disposable income growth (per capita) ----
+income <- read_csv('/Users/skyeb/Desktop/Elections Flipping/RealDisposableIncome.csv')
+
+# average of Q2 each year -> % growth from last year's Q2
+income_year <- income %>%
+  mutate(year  = as.numeric(format(observation_date, "%Y")),
+         month = as.numeric(format(observation_date, "%m"))) %>%
+  filter(month %in% 4:6) %>%
+  group_by(year) %>%
+  summarise(q2_income = mean(A229RX0), .groups = "drop") %>%
+  arrange(year) %>%
+  mutate(income_growth = (q2_income / lag(q2_income) - 1) * 100)
+
+races <- left_join(races, dplyr::select(income_year, year, income_growth), by = "year")
+
+races <- races %>%
+  mutate(blue_income_growth = ifelse(president_blue == 1, income_growth, -income_growth))
+
+# ---- 6. Rows that are safe to model ----
+model_data <- races %>%
+  filter(!is.na(flip),
+         !uncontested, !prev_uncontested,
+         !(office == "HOUSE" & year %% 10 == 2))   # new district maps in years ending in 2
+
+model_data$blue_change_pts <- model_data$blue_change * 100
+write_csv(races, "all_races.csv")
+write_csv(model_data, "model_data.csv")
+```
+
+# EDA
+
+```{r}
+pairs(blue_change ~ prev_blue_share +
+        unemp_prev_year + blue_net_approval, data = model_data)
+
+boxplot(model_data$blue_change ~ model_data$president_blue)
+boxplot(model_data$blue_change ~ model_data$midterm_year)
+boxplot(model_data$blue_change ~ model_data$president_blue)
+boxplot(model_data$blue_change ~ model_data$senate)
+```
+
+# Variable selection with LASSO and Full OLS model
+```{r}
+library(glmnet)
+
+# keep only races with every variable present, so x and y line up row for row
+model_vars <- c("blue_change", "prev_blue_share", "president_blue", "midterm_year",
+                "unemp_prev_year", "senate", "net_approval",
+                "blue_party_years", "income_growth")
+model_data <- model_data[complete.cases(model_data[, model_vars]), ]
+
+y = model_data$blue_change_pts
+x = model.matrix(blue_change ~ prev_blue_share + president_blue * midterm_year +
+                   unemp_prev_year * president_blue + senate + net_approval + net_approval*president_blue +
+                   blue_party_years + income_growth*president_blue, data = model_data)[, -1]
+
+cv_model = cv.glmnet(x, y, alpha = 1)
+plot(cv_model)
+
+bestLambda = cv_model$lambda.min
+bestLambda
+
+lasso_coefs <- coef(cv_model, s = "lambda.min")
+
+nonzero_idx <- which(lasso_coefs != 0)
+selected_vars <- rownames(lasso_coefs)[nonzero_idx]
+selected_vars <- selected_vars[selected_vars != "(Intercept)"]
+
+print(selected_vars)
+
+df_selected <- data.frame(y = y, x[, selected_vars, drop = FALSE])
+
+
+modelALL <- lm(y~prev_blue_share + president_blue * midterm_year +
+                   unemp_prev_year * president_blue + senate + net_approval + net_approval*president_blue +
+                   blue_party_years + income_growth*president_blue, data = model_data)
+summary(modelALL)
+
+
+# OLS on only the selected variables
+model <- lm(y ~ ., data = df_selected)
+summary(model)
+plot(model)
+ks.test(model$residuals, rnorm(n = length(model$residuals), mean = mean(noOutlierModel$residuals), sd = sd(model$residuals)))
+
+bp_results <- bptest(model)
+bp_results
+
+coef_plot(model, df_selected, "What moves a seat toward or away from blue")
+```
+# OutlierRemoval
+```{r}
+library(lmtest)
+library(faraway)
+
+noOutliers <- subset(df_selected, abs(y) <= 25)
+noOutlierModel <- lm(y ~ ., data = noOutliers)
+summary(noOutlierModel)
+plot(noOutlierModel)
+
+set.seed(22)
+ks.test(noOutlierModel$residuals, rnorm(n = length(noOutlierModel$residuals), mean = mean(noOutlierModel$residuals), sd = sd(noOutlierModel$residuals)))
+
+bp_results <- bptest(noOutlierModel)
+bp_results
+
+keep <- abs(df_selected$y) <= 25
+noOutlierYears <- model_data$year[keep]
+
+coef_plot(noOutlierModel, noOutliers, "What moves a seat toward or away from blue")
+```
+
+
+
+
+
+
+#SENATE HOUSE SPLIT
+
+#COEF PLOT FUNCTION
+```{r}
+coef_plot <- function(model, data, title) {
+  est  <- summary(model)$coefficients[-1, ]
+  X    <- model.matrix(model)
+  sds  <- apply(X[, rownames(est), drop = FALSE], 2, sd)
+  crit <- qt(0.975, df = model$df.residual)
+
+  plotDf <- data.frame(term     = rownames(est),
+                       estimate = est[, "Estimate"] * sds,
+                       lower    = (est[, "Estimate"] - crit * est[, "Std. Error"]) * sds,
+                       upper    = (est[, "Estimate"] + crit * est[, "Std. Error"]) * sds)
+  plotDf$term <- factor(plotDf$term, levels = plotDf$term[order(plotDf$estimate)])
+
+  ggplot(plotDf, aes(x = estimate, y = term)) +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "red") +
+    geom_pointrange(aes(xmin = lower, xmax = upper)) +
+    labs(title = title,
+         x = "Effect of a 1 SD increase, in percentage points (95% CI)", y = NULL) +
+    theme_minimal()
+}
+```
+
+
+
+#The Senate Model
+```{r}
+keep        <- abs(df_selected$y) <= 25
+isSenate    <- model_data$senate[keep] == 1
+senateData  <- noOutliers[isSenate, ]
+senateData$senate <- NULL
+
+senateYears <- model_data$year[keep][isSenate]
+
+senateModel <- lm(y ~ ., data = senateData)
+summary(senateModel)
+```
+
+#Senate Diagnostics
+```{r}
+library(lmtest)
+library(faraway)
+library(sandwich)
+library(ggplot2)
+
+plot(senateModel)
+ks.test(senateModel$residuals, rnorm(n = length(senateModel$residuals), mean = mean(senateModel$residuals), sd = sd(senateModel$residuals)))
+
+bp_results <- bptest(senateModel)
+bp_results
+
+coeftest(senateModel, vcov = vcovCL(senateModel, cluster = senateYears))
+coef_plot(senateModel, senateData, senateYears, "What moves a Senate seat toward blue")
+```
+
+
+#The House Model
+```{r}
+library(glmnet)
+
+house_model_vars <- c("blue_change", "prev_blue_share", "president_blue", "midterm_year",
+                      "unemp_prev_year", "blue_net_approval",
+                      "blue_party_years", "blue_income_growth", "blue_incumbent")
+
+house_model_data <- model_data[model_data$house == 1, ]
+house_model_data <- house_model_data[complete.cases(house_model_data[, house_model_vars]), ]
+
+house_y = house_model_data$blue_change * 100      # percentage points
+house_x = model.matrix(blue_change ~ prev_blue_share + president_blue * midterm_year +
+                         unemp_prev_year * president_blue + blue_net_approval +
+                         blue_party_years + blue_income_growth + blue_incumbent,
+                       data = house_model_data)[, -1]
+
+house_cv_model = cv.glmnet(house_x, house_y, alpha = 1)
+plot(house_cv_model)
+
+house_lasso_coefs <- coef(house_cv_model, s = "lambda.min")
+
+nonzero_idx <- which(house_lasso_coefs != 0)
+house_selected_vars <- rownames(house_lasso_coefs)[nonzero_idx]
+house_selected_vars <- house_selected_vars[house_selected_vars != "(Intercept)"]
+
+print(house_selected_vars)
+
+house_df_selected <- data.frame(y = house_y, house_x[, house_selected_vars, drop = FALSE])
+
+houseModel <- lm(y ~ ., data = house_df_selected)
+summary(houseModel)
+```
+
+
+#House Diagnostics
+```{r}
+library(lmtest)
+library(faraway)
+library(sandwich)
+
+plot(houseModel)
+ks.test(houseModel$residuals, rnorm(n = length(houseModel$residuals), mean = mean(houseModel$residuals), sd = sd(houseModel$residuals)))
+
+bp_results <- bptest(houseModel)
+bp_results
+
+
+houseYears <- house_model_data$year
+coeftest(houseModel, vcov = vcovCL(houseModel, cluster = houseYears))
+
+coef_plot(houseModel, house_df_selected, houseYears, "What moves a House seat toward blue")
+```
+
+
+
+
+
+#pre and post 2001
+```{r}
+newData <- df_selected
+newData$post2001 <- as.numeric(model_data$year >= 2001)
+
+# newModel <- lm(y ~ prev_blue_share + president_blue * midterm_year +
+#                    unemp_prev_year * president_blue + senate + net_approval + net_approval*president_blue +
+#                    blue_party_years + post2001*income_growth*president_blue + post2001 + post2001*senate + post2001*blue_party_years + post2001*net_approval, data = newData)
+
+newModel = lm(y ~ post2001*(prev_blue_share + president_blue * midterm_year +
+                   unemp_prev_year * president_blue + senate + net_approval + net_approval*president_blue +
+                   blue_party_years), data = newData)
+
+summary(newModel)
+coef_plot(newModel, newData, "What moves a seat toward or away from blue (2001-2024)")
+```
+
+#POST2001
+```{r}
+yearsKept    <- model_data$year
+
+modernData   <- df_selected[yearsKept >= 2001, ]
+modernYears  <- yearsKept[yearsKept >= 2001]
+
+modernModel  <- lm(y ~ ., data = modernData)
+summary(modernModel)
+
+coef_plot(modernModel, modernData, "What moves a seat toward or away from blue (2001-2024)")
+
+plot(modernModel)
+
+ks.test(modernModel$residuals, rnorm(n = length(modernModel$residuals), mean = mean(modernModel$residuals), sd = sd(modernModel$residuals)))
+bp_results <- bptest(modernModel)
+bp_results
+```
+
+#PRE 2001
+```{r}
+yearsAll  <- model_data$year
+
+oldData   <- df_selected[yearsAll < 2001, ]
+oldYears  <- yearsAll[yearsAll < 2001]
+
+oldModel  <- lm(y ~ ., data = oldData)
+summary(oldModel)
+
+coef_plot(oldModel, oldData, "What moves a seat toward or away from blue (1978-2000)")
+
+plot(oldModel)
+set.seed(234)
+bp_results <- bptest(oldModel)
+bp_results
+ks.test(oldModel$residuals, rnorm(n = length(oldModel$residuals), mean = mean(oldModel$residuals), sd = sd(oldModel$residuals)))
+```
